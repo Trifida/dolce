@@ -65,8 +65,23 @@ const VARIANTS = [
 
 function checkBindgen() {
   const want = bindgenVersion();
-  const got = has("wasm-bindgen") ? execFileSync("wasm-bindgen", ["--version"], { encoding: "utf8" }).trim().split(" ")[1] : null;
-  if (got !== want) throw new Error(`要 wasm-bindgen-cli ${want}（现在 ${got ?? "没有"}）：cargo install wasm-bindgen-cli --version ${want}`);
+  // Render 等环境中 Cargo 的 bin 目录可能没有被 Node 子进程继承到 PATH；
+  // 优先按 CARGO_HOME / 用户 Cargo 默认目录定位，再回退到 PATH。
+  const binDir = join(process.env.CARGO_HOME ?? join(homedir(), ".cargo"), "bin");
+  const candidates = [
+    join(binDir, process.platform === "win32" ? "wasm-bindgen.exe" : "wasm-bindgen"),
+    process.platform === "win32" ? "wasm-bindgen.exe" : "wasm-bindgen",
+  ];
+  for (const candidate of candidates) {
+    try {
+      const got = execFileSync(candidate, ["--version"], { encoding: "utf8" }).trim().split(" ")[1];
+      if (got === want) return candidate;
+      if (candidate !== candidates[1]) throw new Error(`要 wasm-bindgen-cli ${want}（现在 ${got}）：cargo install wasm-bindgen-cli --version ${want}`);
+    } catch (error) {
+      if (candidate !== candidates[1] && error.message?.startsWith("要 wasm-bindgen-cli")) throw error;
+    }
+  }
+  throw new Error(`要 wasm-bindgen-cli ${want}（现在没有）：cargo install wasm-bindgen-cli --version ${want}`);
 }
 
 function buildOmr() {
@@ -76,7 +91,7 @@ function buildOmr() {
     return !(existsSync(stamp) && statSync(stamp).mtimeMs > srcTime);
   });
   if (!todo.length) return;
-  checkBindgen();
+  const wasmBindgen = checkBindgen();
   mkdirSync(out, { recursive: true });
   for (const v of todo) {
     console.log(`[build-wasm] 编 omr-wasm（${v.features}）…`);
@@ -87,7 +102,7 @@ function buildOmr() {
     });
     const wasm = join(target, `wasm32-unknown-unknown/release/${NAME}.wasm`);
     // 去掉名字段（30 → 21 MB；panic 信息照打，只是栈上没函数名）
-    run("wasm-bindgen", [wasm, "--target", "web", "--no-typescript", "--remove-name-section", "--remove-producers-section", "--out-dir", out, "--out-name", v.name]);
+    run(wasmBindgen, [wasm, "--target", "web", "--no-typescript", "--remove-name-section", "--remove-producers-section", "--out-dir", out, "--out-name", v.name]);
     // 不过 wasm-opt：2026-11-23 量过 -O2 让原始体积小一成多，但 brotli / gzip 后反而大 8% / 2%（3714 → 4031 KB），
     // 网上传的是压缩后的；CI（Pages）本来也没装 binaryen，本机再过一遍只会让发布前验证对不上线上
     // 也不用 fat LTO（lto = "fat"、codegen-units = 1）：2026-11-23 量过原始体积 22.1 → 19.9 MB，gzip 只小 1%（5389 → 5338 KB），
@@ -105,7 +120,7 @@ export function buildDolce() {
   const srcTime = Math.max(newest(crates, 0, (n) => (n.startsWith("omr") ? DOLCE_OMR_DEPS.includes(n) : !DOLCE_SKIP.includes(n))), statSync(join(crates, "Cargo.lock")).mtimeMs, statSync(fileURLToPath(import.meta.url)).mtimeMs);
   const stamps = [DOLCE_NAME, JCX_NAME, EXPORT_NAME].map((n) => join(DOLCE_OUT, `${n}_bg.wasm`));
   if (stamps.every((f) => existsSync(f) && statSync(f).mtimeMs > srcTime)) return;
-  checkBindgen();
+  const wasmBindgen = checkBindgen();
   mkdirSync(DOLCE_OUT, { recursive: true });
   console.log("[build-wasm] 编 dolce-wasm、dolce-jcx-wasm、dolce-export-wasm …");
   const target = join(crates, "target/wasm-dolce");
@@ -114,20 +129,20 @@ export function buildDolce() {
   for (const name of [DOLCE_NAME, JCX_NAME, EXPORT_NAME]) {
     const wasm = join(target, `wasm32-unknown-unknown/wasm-dolce/${name}.wasm`);
     // 去掉名字段（编辑器开机就载；panic 信息照打，只是栈上没函数名）
-    run("wasm-bindgen", [wasm, "--target", "web", "--no-typescript", "--remove-name-section", "--remove-producers-section", "--out-dir", DOLCE_OUT, "--out-name", name]);
+    run(wasmBindgen, [wasm, "--target", "web", "--no-typescript", "--remove-name-section", "--remove-producers-section", "--out-dir", DOLCE_OUT, "--out-name", name]);
   }
 }
 
 /** 带对拍探针的那份 dolce-wasm（`--features probe`）：只给 dev `rs-diff.mjs` 用，编到 out/dolce-probe/（不进打包、不入库）。
  *  `node scripts/build-wasm.mjs probe`；与开机那份各用自己的 target 目录。 */
 export function buildDolceProbe() {
-  checkBindgen();
+  const wasmBindgen = checkBindgen();
   const outDir = join(root, "out/dolce-probe");
   mkdirSync(outDir, { recursive: true });
   console.log("[build-wasm] 编 dolce-wasm（带对拍探针）…");
   const target = join(crates, "target/wasm-dolce-probe");
   run("cargo", ["build", "-p", "dolce-wasm", "--features", "probe", "--release", "--target", "wasm32-unknown-unknown", "--target-dir", target], { cwd: crates });
-  run("wasm-bindgen", [join(target, `wasm32-unknown-unknown/release/${DOLCE_NAME}.wasm`), "--target", "web", "--no-typescript", "--out-dir", outDir, "--out-name", DOLCE_NAME]);
+  run(wasmBindgen, [join(target, `wasm32-unknown-unknown/release/${DOLCE_NAME}.wasm`), "--target", "web", "--no-typescript", "--out-dir", outDir, "--out-name", DOLCE_NAME]);
 }
 
 /** pdfium-binaries 的 wasm 包（pdfium.js + pdfium.wasm），缓存在 ~/.cache/dolce-pdfium/<构建号>/wasm/。 */
